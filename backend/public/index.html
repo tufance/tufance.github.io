@@ -594,6 +594,9 @@
   <div class="note">💡 Fiyatları elle aramak istemezsen sohbete <b>"güncelle"</b> yaz — Yahoo Finance ve TEFAS'tan çekip buraya yazdırayım.</div>
   <div class="uhead">Kur & Endeks</div><div id="ratesFields"></div>
   <div class="uhead">Varlık fiyatları (₺)</div><div id="priceFields"></div>
+  <div class="uhead" style="margin-top:18px">Bakım</div>
+  <div style="font-size:11.5px;color:var(--muted);line-height:1.5;margin-bottom:8px">Silinen/satılan bir işlemden sonra nakit, net yatırım ya da Geçmiş tutarsız görünüyorsa: önce yedek alınır, sonra her şey işlemlerden sıfırdan yeniden hesaplanır. Yatırımların, katkıların ve hedeflerin korunur.</div>
+  <button class="btn-ghost" id="repairBtn" style="width:100%;justify-content:center">🔧 Geçmişi onar & yeniden hesapla</button>
   <div class="modal-actions"><button class="btn-ghost" onclick="closeModal('updateOverlay')">Kapat</button><button class="btn-primary" id="saveUpdate">Kaydet ve hesapla</button></div>
 </div></div>
 
@@ -644,7 +647,8 @@ const GCCY=["USD","TRY","EUR"]; // tasarruf/hedef/projeksiyon para birimleri
 
 let HOLDINGS=[],SNAPS=[],CASH=0,SALES=[];
 let TRANSACTIONS=[];
-let DAILY_HISTORY=[]; // {date:"YYYY-MM-DD", value, cashFlow, netInvested}
+let DAILY_HISTORY=[]; // {date:"YYYY-MM-DD", value, cashFlow, netInvested, synthetic?}
+let CASH_OPS=[]; // {id,date,amount,kind:'deposit'|'withdraw'|'opening',note} — dated external cash ledger
 let CONTRIB=[];           // {id,ym,amount,ccy,note}
 let SAV_TARGET={amount:1000,ccy:"USD"};
 let GOALS=[];             // {id,name,amount,ccy,date}
@@ -767,6 +771,116 @@ function recomputeFromTransactions(){
   HOLDINGS = result.positions.map(p => ({ ...p, price: oldByKey.get(p.id) ?? null }));
   SALES = result.sales;
   syncContribFromTransactions();
+  ___rebuildDerived();
+}
+
+/* ===== Derived cash + daily history (single source of truth = TRANSACTIONS + CASH_OPS) =====
+   CASH, cashFlow and netInvested are DERIVED, never bumped-and-frozen. So deleting/editing a
+   transaction recomputes everything "as if it never happened" — no residue in Geçmiş. */
+function ___recomputeCashFromLedger(){
+  let cash = 0;
+  for (const tx of TRANSACTIONS){
+    if (tx.side === 'sell') cash += tx.qty * tx.price;          // proceeds enter wallet
+    else if (tx.fromCash)   cash -= tx.qty * tx.price;          // buy funded from wallet
+  }
+  for (const op of (CASH_OPS||[])){
+    if (op.kind === 'deposit' || op.kind === 'withdraw') cash += op.amount; // signed
+  }
+  CASH = cash;
+}
+function ___externalFlowByDate(){
+  // External capital in/out, by date: new-money buys (not fromCash) + all cash ops (incl. opening).
+  const flow = {};
+  for (const tx of TRANSACTIONS){
+    if (tx.side === 'buy' && !tx.fromCash){
+      flow[tx.date] = (flow[tx.date]||0) + tx.qty * tx.price;
+    }
+  }
+  for (const op of (CASH_OPS||[])){
+    flow[op.date] = (flow[op.date]||0) + op.amount;
+  }
+  return flow;
+}
+function ___rebuildDailyHistory(){
+  const flow = ___externalFlowByDate();
+  const byDate = new Map(DAILY_HISTORY.map(e => [e.date, e]));
+  for (const d in flow){
+    if (!byDate.has(d)){
+      const e = { date:d, value:0, cashFlow:0, netInvested:0, synthetic:true };
+      DAILY_HISTORY.push(e); byDate.set(d, e);
+    }
+  }
+  const asc = DAILY_HISTORY.slice().sort((a,b)=> a.date<b.date?-1:a.date>b.date?1:0);
+  let cum = 0, lastVal = 0;
+  for (const e of asc){
+    e.cashFlow = flow[e.date] || 0;
+    cum += e.cashFlow;
+    e.netInvested = cum;
+    // Synthetic (no real market mark) days: carry value forward + the inflow → TWR-neutral.
+    if (e.synthetic) e.value = (lastVal || 0) + e.cashFlow;
+    if (e.value > 0) lastVal = e.value;
+  }
+  DAILY_HISTORY = asc;
+}
+function ___rebuildDerived(){
+  ___recomputeCashFromLedger();
+  ___rebuildDailyHistory();
+  ___snapshotTodayValue(); // today's real mark = holdings + cash
+}
+function ___earliestLedgerDate(){
+  let d = ___todayISO();
+  for (const tx of TRANSACTIONS) if (tx.date && tx.date < d) d = tx.date;
+  for (const e of DAILY_HISTORY) if (e.date && e.date < d) d = e.date;
+  return d;
+}
+/* One-time, lossless migration: preserve the user's current CASH and netInvested while switching
+   to the derived model. Seeds dated opening entries so totals are unchanged. */
+function ___migrateCashLedger(prevCash, prevNetInvested){
+  if (state.cashLedgerMigrated) return;
+  const earliest = ___earliestLedgerDate();
+  // cash explained by transactions alone:
+  let cashFromTx = 0;
+  for (const tx of TRANSACTIONS){
+    if (tx.side==='sell') cashFromTx += tx.qty*tx.price;
+    else if (tx.fromCash) cashFromTx -= tx.qty*tx.price;
+  }
+  const depositSeed = (prevCash||0) - cashFromTx;
+  if (Math.abs(depositSeed) > 0.005){
+    CASH_OPS.push({ id:id(), date:earliest, amount:depositSeed, kind:'deposit', note:'migration: açılış nakit' });
+  }
+  ___rebuildDerived();
+  const curNet = DAILY_HISTORY.length ? DAILY_HISTORY[DAILY_HISTORY.length-1].netInvested : 0;
+  const openingAdj = (prevNetInvested||0) - curNet;
+  if (Math.abs(openingAdj) > 0.005){
+    CASH_OPS.push({ id:id(), date:earliest, amount:openingAdj, kind:'opening', note:'migration: açılış net yatırım' });
+    ___rebuildDerived();
+  }
+  state.cashLedgerMigrated = true;
+}
+/* Authoritative repair for already-corrupted state (deleted-tx residue): rebuild CASH, netInvested
+   and the equity curve purely from TRANSACTIONS + genuine manual cash ops. Backs up first. */
+function ___repairHistory(){
+  const ok = confirm(
+    "Geçmişi onar?\n\n"+
+    "• Tüm verilerin önce yedeklenir (localStorage).\n"+
+    "• Nakit bakiyen, net yatırımın ve geçmiş kayıtların İŞLEMLERDEN sıfırdan, tutarlı şekilde yeniden hesaplanır.\n"+
+    "• Silinmiş işlemlerden kalan kalıntılar temizlenir.\n"+
+    "• Yatırımların (işlemler), katkıların ve hedeflerin KORUNUR.\n\n"+
+    "Not: Eskiden elle eklediğin nakit varsa yeniden girmen gerekebilir."
+  );
+  if (!ok) return;
+  try{
+    const backup = JSON.stringify(dumpState());
+    localStorage.setItem('pf_backup_'+new Date().toISOString().replace(/[:.]/g,'-'), backup);
+  }catch(e){}
+  // keep only genuine manual wallet ops (drop migration seeds), reset the (unreconstructable) equity curve
+  CASH_OPS = (CASH_OPS||[]).filter(op =>
+    (op.kind==='deposit'||op.kind==='withdraw') && !String(op.note||'').includes('migration'));
+  DAILY_HISTORY = [];
+  state.cashLedgerMigrated = true;
+  recomputeFromTransactions(); // positions + derived cash/history + today snapshot
+  save(); renderTab();
+  toast("Geçmiş onarıldı · yedek alındı");
 }
 
 /* ===== M5: TX → CONTRIB auto-sync ===== */
@@ -1141,10 +1255,8 @@ function gv(id){return document.getElementById(id).value.trim()}
 function ___finalizeBuy(tx, fromCash) {
   TRANSACTIONS.push(tx);
   const totalCost = tx.qty * tx.price;
-  if (fromCash) { CASH -= totalCost; toast(`${moneyTRY(totalCost)} kasadan kullanıldı`); }
-  else { ___bumpCashFlow(totalCost); toast("Yatırım eklendi"); }
-  recomputeFromTransactions();
-  ___snapshotTodayValue();
+  recomputeFromTransactions(); // derives CASH (fromCash wallet use) + daily history (new-money flow) + today snapshot
+  toast(fromCash ? `${moneyTRY(totalCost)} kasadan kullanıldı` : "Yatırım eklendi");
   closeModal('addOverlay');
   save();
   renderTab();
@@ -1431,8 +1543,7 @@ document.getElementById('confirmSell').onclick=()=>{
     qty, price
   };
   TRANSACTIONS.push(sellTx);
-  CASH += qty * price;
-  recomputeFromTransactions();
+  recomputeFromTransactions(); // proceeds enter CASH via ledger; history/today re-derived
   closeModal('sellOverlay');
   save();
   renderTab();
@@ -1442,6 +1553,7 @@ document.getElementById('confirmSell').onclick=()=>{
 /* ===== update ===== */
 function openUpdate(){const rf=document.getElementById('ratesFields');const rdefs=[["usdtry","Dolar/TL"],["eurtry","Euro/TL"],["gramAltin","Gram Altın ₺"],["btcTRY","Bitcoin ₺"],["ethTRY","Ethereum ₺"],["bist100","BIST 100"]];rf.innerHTML=rdefs.map(([k,l])=>`<div class="urow"><div><span class="un">${l}</span></div><input data-rate="${k}" value="${RATES[k]}"></div>`).join('');const pf=document.getElementById('priceFields');pf.innerHTML=HOLDINGS.map(h=>`<div class="urow"><div><span class="un">${h.code}</span> <span class="uc">${h.name}</span></div><input data-price="${h.id}" value="${isPending(h)?'':h.price}" placeholder="${isPending(h)?'fiyat gir':''}"></div>`).join('');document.getElementById('updateOverlay').classList.add('open');}
 document.getElementById('saveUpdate').onclick=()=>{document.querySelectorAll('[data-rate]').forEach(i=>{const v=parseFloat(i.value);if(!isNaN(v))RATES[i.dataset.rate]=v;});document.querySelectorAll('[data-price]').forEach(i=>{const h=HOLDINGS.find(x=>x.id===i.dataset.price);if(!h)return;const v=parseFloat(i.value);if(isNaN(v))return;if(!isPending(h)&&h.price>0)h.dayPct=(v-h.price)/h.price*100;h.price=v;});HOLDINGS.forEach(h=>{if(h.type==="doviz"&&h.code==="USD")h.price=RATES.usdtry;else if(h.type==="doviz"&&h.code==="EUR")h.price=RATES.eurtry;else if(h.type==="altin")h.price=RATES.gramAltin;else if(h.type==="kripto"&&h.code==="BTC")h.price=RATES.btcTRY;else if(h.type==="kripto"&&h.code==="ETH")h.price=RATES.ethTRY;});const ci=currentIndices();if(ci){const today=new Date().toISOString().slice(0,10);if(SNAPS.length&&SNAPS[SNAPS.length-1].date===today)SNAPS[SNAPS.length-1]={date:today,idx:ci};else SNAPS.push({date:today,idx:ci});}state.lastUpdate=new Date().toLocaleString('tr-TR',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'});closeModal('updateOverlay');save();renderTab();toast("Fiyatlar güncellendi");};
+document.getElementById('repairBtn').onclick = ___repairHistory;
 
 /* ===== contributions ===== */
 let editingContrib=null;
@@ -1468,9 +1580,9 @@ function dumpState(){
     holdings: HOLDINGS,
     sales: SALES,
     dailyHistory: DAILY_HISTORY,
-    cash: CASH, contrib: CONTRIB, goals: GOALS, snaps: SNAPS,
+    cash: CASH, cashOps: CASH_OPS, contrib: CONTRIB, goals: GOALS, snaps: SNAPS,
     savTarget: SAV_TARGET, mileDates: MILE_DATES,
-    proj: PROJ, state: state, schemaVersion: 3
+    proj: PROJ, state: state, schemaVersion: 4
   };
 }
 
@@ -1504,6 +1616,7 @@ function hydrate(data){
     state.costMethod = data.costMethod;
   }
   CASH = data.cash ?? 0;
+  CASH_OPS = Array.isArray(data.cashOps) ? data.cashOps : [];
   CONTRIB = data.contrib ?? [];
   GOALS = data.goals ?? [];
   SNAPS = data.snaps ?? [];
@@ -1511,8 +1624,15 @@ function hydrate(data){
   MILE_DATES = data.mileDates ?? {};
   PROJ = Object.assign({value:null,monthly:null,annual:10,years:10}, data.proj ?? {});
   if (data.state) state = Object.assign(state, data.state);
-  // Now compute HOLDINGS and SALES from TX
+  // Capture pre-migration headline totals so migration can preserve them losslessly.
+  const __prevCash = data.cash ?? 0;
+  const __prevNet = Array.isArray(data.dailyHistory) && data.dailyHistory.length
+    ? (data.dailyHistory.slice().sort((a,b)=> a.date<b.date?-1:1).pop().netInvested || 0)
+    : 0;
+  // Now compute HOLDINGS and SALES from TX (also derives CASH + daily history)
   recomputeFromTransactions();
+  // One-time migration to the derived cash-ledger model (preserves CASH & netInvested).
+  if (!state.cashLedgerMigrated) ___migrateCashLedger(__prevCash, __prevNet);
 }
 
 let saveTimer = null;
@@ -1646,9 +1766,8 @@ document.getElementById('cashFillAll').onclick = (e)=>{
 document.getElementById('cashAddBtn').onclick = ()=>{
   const v = +document.getElementById('cash_amt').value;
   if (!(v>0)){ toast("Tutar > 0 olmalı"); return; }
-  CASH += v;
-  ___bumpCashFlow(v);
-  ___snapshotTodayValue();
+  CASH_OPS.push({ id:id(), date:___todayISO(), amount:v, kind:'deposit' });
+  ___rebuildDerived();
   closeModal('cashOverlay');
   save(); renderTab();
   toast(`+${moneyTRY(v)} nakit eklendi`);
@@ -1657,9 +1776,8 @@ document.getElementById('cashWithdrawBtn').onclick = ()=>{
   const v = +document.getElementById('cash_amt').value;
   if (!(v>0)){ toast("Tutar > 0 olmalı"); return; }
   if (v > CASH){ toast(`Kasada ${moneyTRY(CASH)} var, ${moneyTRY(v)} çekilemez`); return; }
-  CASH -= v;
-  ___bumpCashFlow(-v);
-  ___snapshotTodayValue();
+  CASH_OPS.push({ id:id(), date:___todayISO(), amount:-v, kind:'withdraw' });
+  ___rebuildDerived();
   closeModal('cashOverlay');
   save(); renderTab();
   toast(`−${moneyTRY(v)} nakit çıkarıldı`);
