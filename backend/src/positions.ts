@@ -7,7 +7,10 @@ export interface Transaction {
   code: string;
   name: string;
   qty: number;
+  /** Always TRY. Foreign stock/ETF trades also keep what was entered: USD price and USD/TRY rate. */
   price: number;
+  priceUSD?: number;
+  fxRate?: number;
   fromCash?: boolean;
   bmAtCost?: { gold: number; usd: number; bist: number } | null;
 }

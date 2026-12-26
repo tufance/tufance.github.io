@@ -1,4 +1,4 @@
-import { fetchYahooQuote } from "./yahoo";
+import { fetchUsdTryClose, fetchYahooQuote } from "./yahoo";
 import { fetchTefasFund } from "./tefas";
 import { buildRates } from "./rates";
 import { readUserEmail } from "./auth";
@@ -66,6 +66,23 @@ async function handlePrices(request: Request): Promise<Response> {
   return jsonResponse(body, 200, { "cache-control": "public, max-age=60" });
 }
 
+/** USD/TRY for a trade date: the live rate for today, the daily close for past dates. */
+async function handleFx(request: Request): Promise<Response> {
+  const date = new URL(request.url).searchParams.get("date") ?? "";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) {
+    return jsonResponse({ error: "invalid_date" }, 400);
+  }
+  const today = new Date().toISOString().slice(0, 10);
+  try {
+    const usdtry = date >= today
+      ? (await fetchYahooQuote("TRY=X")).price
+      : (await fetchUsdTryClose(date)).rate;
+    return jsonResponse({ date, usdtry }, 200, { "cache-control": "public, max-age=60" });
+  } catch (e) {
+    return jsonResponse({ error: (e as Error).message || "upstream_error" }, 502);
+  }
+}
+
 async function handleGetData(request: Request, env: Env): Promise<Response> {
   const email = readUserEmail(request);
   if (!email) return new Response("unauthorized", { status: 401 });
@@ -127,6 +144,8 @@ export default {
       ctx.waitUntil(cache.put(cacheKey, response.clone()));
       return response;
     }
+
+    if (path === "/fx") return handleFx(request);
 
     if (path === "/data") {
       if (request.method === "GET") return handleGetData(request, env);
