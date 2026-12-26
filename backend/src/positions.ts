@@ -12,6 +12,12 @@ export interface Transaction {
   priceUSD?: number;
   fxRate?: number;
   fromCash?: boolean;
+  /** Trade fee, always TRY. A fee entered in USD also keeps the USD amount and the rate. */
+  fee?: number;
+  feeUSD?: number;
+  feeFxRate?: number;
+  /** The fee was paid with new money because the cash wallet could not cover it. */
+  feeNewMoney?: boolean;
   bmAtCost?: { gold: number; usd: number; bist: number } | null;
 }
 
@@ -55,6 +61,11 @@ function byDate(a: Transaction, b: Transaction): number {
   return a.date < b.date ? -1 : a.date > b.date ? 1 : 0;
 }
 
+/** The trade fee is part of the cost of a buy and is deducted from the proceeds of a sell. */
+function unitCostWithFee(tx: Transaction): number {
+  return tx.fee ? tx.price + tx.fee / tx.qty : tx.price;
+}
+
 export function fifoForCode(txs: Transaction[]): CodeResult {
   const sorted = txs.slice().sort(byDate);
   const lots: Array<{ qty: number; price: number; date: string; bm: { gold: number; usd: number; bist: number } | null }> = [];
@@ -63,7 +74,7 @@ export function fifoForCode(txs: Transaction[]): CodeResult {
 
   for (const tx of sorted) {
     if (tx.side === "buy") {
-      lots.push({ qty: tx.qty, price: tx.price, date: tx.date, bm: tx.bmAtCost ?? null });
+      lots.push({ qty: tx.qty, price: unitCostWithFee(tx), date: tx.date, bm: tx.bmAtCost ?? null });
     } else {
       let remaining = tx.qty;
       let costRemoved = 0;
@@ -77,7 +88,7 @@ export function fifoForCode(txs: Transaction[]): CodeResult {
         consumed += used;
         if (oldest.qty <= EPS) lots.shift();
       }
-      const proceeds = consumed * tx.price;
+      const proceeds = consumed * tx.price - (tx.fee ?? 0);
       const pnl = proceeds - costRemoved;
       realizedPnL += pnl;
       sales.push({
@@ -118,12 +129,12 @@ export function wavgForCode(txs: Transaction[]): CodeResult {
         firstBuyBm = tx.bmAtCost ?? null;
       }
       qty += tx.qty;
-      totalCost += tx.qty * tx.price;
+      totalCost += tx.qty * unitCostWithFee(tx);
     } else {
       const avgCost = qty > 0 ? totalCost / qty : 0;
       const sellQty = Math.min(tx.qty, qty);
       const costRemoved = sellQty * avgCost;
-      const proceeds = sellQty * tx.price;
+      const proceeds = sellQty * tx.price - (tx.fee ?? 0);
       const pnl = proceeds - costRemoved;
       realizedPnL += pnl;
       qty -= sellQty;

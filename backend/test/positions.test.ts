@@ -137,3 +137,24 @@ describe("computePositions", () => {
     expect(r.sales).toHaveLength(1);
   });
 });
+
+describe("trade fees", () => {
+  const txs = [
+    { ...buy("2026-01-01", 100, 50), fee: 100 },
+    { ...buy("2026-02-01", 100, 70), fee: 20 },
+    { ...sell("2026-03-01", 50, 80), fee: 30 },
+  ];
+
+  it("fifo: buy fee raises the lot's cost, sell fee lowers the proceeds", () => {
+    const r = fifoForCode(txs);
+    expect(r.sales[0].proceeds).toBe(3970);
+    expect(r.realizedPnL).toBe(3970 - 50 * 51);
+    expect(r.unitCost).toBeCloseTo((50 * 51 + 100 * 70.2) / 150, 9);
+  });
+
+  it("wavg: buy fees are averaged in, sell fee lowers the proceeds", () => {
+    const r = wavgForCode(txs);
+    expect(r.unitCost).toBeCloseTo(60.6, 9);
+    expect(r.realizedPnL).toBeCloseTo(3970 - 50 * 60.6, 9);
+  });
+});

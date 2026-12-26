@@ -544,6 +544,7 @@
     <div class="field"><label id="f_pricelbl">Güncel fiyat (₺) — opsiyonel</label><input id="f_price" type="number" step="any" placeholder="boş bırakılabilir"></div>
     <div class="field"><label>Alım tarihi</label><input id="f_date" type="date"></div>
   </div>
+  <div class="field"><label>İşlem ücreti — opsiyonel</label><div style="display:flex;gap:8px"><input id="f_fee" type="number" step="any" min="0" placeholder="0" style="flex:1;min-width:0"><select id="f_feeCcy" aria-label="Ücret para birimi" style="width:auto"><option value="TRY">₺ TL</option><option value="USD">$ Dolar</option></select></div><div class="muted" id="f_feeInfo" style="font-size:11.5px;margin-top:6px"></div></div>
   <div class="field" id="f_fxField" style="display:none"><label>Dolar kuru (₺) — işlem tarihindeki kur</label><input id="f_fx" type="number" step="any"><div class="muted" id="f_fxInfo" style="font-size:11.5px;margin-top:6px"></div></div>
   <div class="modal-actions"><button class="btn-ghost" onclick="closeModal('addOverlay')">Vazgeç</button><button class="btn-primary" id="saveAdd">Kaydet</button></div>
 </div></div>
@@ -557,6 +558,7 @@
     <div class="field"><label>Satış tarihi</label><input id="s_date" type="date"></div>
   </div>
   <div class="field"><label id="s_pricelbl">Satış fiyatı (₺)</label><input id="s_price" type="number" step="any"></div>
+  <div class="field"><label>İşlem ücreti — opsiyonel</label><div style="display:flex;gap:8px"><input id="s_fee" type="number" step="any" min="0" placeholder="0" style="flex:1;min-width:0"><select id="s_feeCcy" aria-label="Ücret para birimi" style="width:auto"><option value="TRY">₺ TL</option><option value="USD">$ Dolar</option></select></div><div class="muted" id="s_feeInfo" style="font-size:11.5px;margin-top:6px"></div></div>
   <div class="field" id="s_fxField" style="display:none"><label>Dolar kuru (₺) — işlem tarihindeki kur</label><input id="s_fx" type="number" step="any"><div class="muted" id="s_fxInfo" style="font-size:11.5px;margin-top:6px"></div></div>
   <div class="modal-actions"><button class="btn-ghost" onclick="closeModal('sellOverlay')">Vazgeç</button><button class="btn-primary" id="confirmSell">Sat ve nakde çevir</button></div>
 </div></div>
@@ -672,6 +674,8 @@ const MILESTONES=[100000,250000,500000,1000000];
 
 /* ===== TX → positions (clone of backend/src/positions.ts; manual copy until bundler) ===== */
 const POS_EPS = 1e-9;
+// The trade fee is part of the cost of a buy and is deducted from the proceeds of a sell.
+function ___unitCostWithFee(tx){ return tx.fee ? tx.price + tx.fee / tx.qty : tx.price; }
 
 function ___fifoForCode(txs){
   const sorted = txs.slice().sort((a,b)=> a.date<b.date?-1:a.date>b.date?1:0);
@@ -680,7 +684,7 @@ function ___fifoForCode(txs){
   const sales = [];
   for (const tx of sorted) {
     if (tx.side === "buy") {
-      lots.push({qty: tx.qty, price: tx.price, date: tx.date, bm: tx.bmAtCost || null});
+      lots.push({qty: tx.qty, price: ___unitCostWithFee(tx), date: tx.date, bm: tx.bmAtCost || null});
     } else {
       let remaining = tx.qty, costRemoved = 0, consumed = 0;
       while (remaining > POS_EPS && lots.length > 0) {
@@ -692,7 +696,7 @@ function ___fifoForCode(txs){
         consumed += used;
         if (oldest.qty <= POS_EPS) lots.shift();
       }
-      const proceeds = consumed * tx.price;
+      const proceeds = consumed * tx.price - (tx.fee || 0);
       const pnl = proceeds - costRemoved;
       realizedPnL += pnl;
       sales.push({date: tx.date, code: tx.code, name: tx.name, qty: tx.qty, price: tx.price, proceeds, pnl});
@@ -719,12 +723,12 @@ function ___wavgForCode(txs){
     if (tx.side === "buy") {
       if (qty === 0 && !firstBuyDate) { firstBuyDate = tx.date; firstBuyBm = tx.bmAtCost || null; }
       qty += tx.qty;
-      totalCost += tx.qty * tx.price;
+      totalCost += tx.qty * ___unitCostWithFee(tx);
     } else {
       const avgCost = qty > 0 ? totalCost / qty : 0;
       const sellQty = Math.min(tx.qty, qty);
       const costRemoved = sellQty * avgCost;
-      const proceeds = sellQty * tx.price;
+      const proceeds = sellQty * tx.price - (tx.fee || 0);
       const pnl = proceeds - costRemoved;
       realizedPnL += pnl;
       qty -= sellQty;
@@ -782,24 +786,31 @@ function recomputeFromTransactions(){
 /* ===== Derived cash + daily history (single source of truth = TRANSACTIONS + CASH_OPS) =====
    CASH, cashFlow and netInvested are DERIVED, never bumped-and-frozen. So deleting/editing a
    transaction recomputes everything "as if it never happened" — no residue in Geçmiş. */
+function ___cashEffect(tx){
+  let cash = 0;
+  if (tx.side === 'sell') cash += tx.qty * tx.price;            // proceeds enter wallet
+  else if (tx.fromCash)   cash -= tx.qty * tx.price;            // buy funded from wallet
+  if (!tx.feeNewMoney)    cash -= tx.fee || 0;                  // fee leaves the wallet, however the buy was funded
+  return cash;
+}
+function ___newMoney(tx){
+  // Fresh outside money put in by a trade; feeNewMoney = the wallet could not cover the fee.
+  return (tx.side === 'buy' && !tx.fromCash ? tx.qty * tx.price : 0) + (tx.feeNewMoney ? tx.fee || 0 : 0);
+}
 function ___recomputeCashFromLedger(){
   let cash = 0;
-  for (const tx of TRANSACTIONS){
-    if (tx.side === 'sell') cash += tx.qty * tx.price;          // proceeds enter wallet
-    else if (tx.fromCash)   cash -= tx.qty * tx.price;          // buy funded from wallet
-  }
+  for (const tx of TRANSACTIONS) cash += ___cashEffect(tx);
   for (const op of (CASH_OPS||[])){
     if (op.kind === 'deposit' || op.kind === 'withdraw') cash += op.amount; // signed
   }
   CASH = cash;
 }
 function ___externalFlowByDate(){
-  // External capital in/out, by date: new-money buys (not fromCash) + all cash ops (incl. opening).
+  // External capital in/out, by date: new money in trades + all cash ops (incl. opening).
   const flow = {};
   for (const tx of TRANSACTIONS){
-    if (tx.side === 'buy' && !tx.fromCash){
-      flow[tx.date] = (flow[tx.date]||0) + tx.qty * tx.price;
-    }
+    const amount = ___newMoney(tx);
+    if (amount) flow[tx.date] = (flow[tx.date]||0) + amount;
   }
   for (const op of (CASH_OPS||[])){
     flow[op.date] = (flow[op.date]||0) + op.amount;
@@ -845,10 +856,7 @@ function ___migrateCashLedger(prevCash, prevNetInvested){
   const earliest = ___earliestLedgerDate();
   // cash explained by transactions alone:
   let cashFromTx = 0;
-  for (const tx of TRANSACTIONS){
-    if (tx.side==='sell') cashFromTx += tx.qty*tx.price;
-    else if (tx.fromCash) cashFromTx -= tx.qty*tx.price;
-  }
+  for (const tx of TRANSACTIONS) cashFromTx += ___cashEffect(tx);
   const depositSeed = (prevCash||0) - cashFromTx;
   if (Math.abs(depositSeed) > 0.005){
     CASH_OPS.push({ id:id(), date:earliest, amount:depositSeed, kind:'deposit', note:'migration: açılış nakit' });
@@ -893,10 +901,9 @@ function syncContribFromTransactions(){
   // Drop previously auto-generated rows; leave manual ones intact
   CONTRIB = CONTRIB.filter(c => !c.auto);
   for (const tx of TRANSACTIONS){
-    if (tx.side !== 'buy') continue;
-    if (tx.fromCash) continue; // internal reallocation, not fresh money
-    const totalTRY = tx.qty * tx.price;
-    const rateUSD = (tx.bmAtCost && tx.bmAtCost.usd) || RATES.usdtry || 1;
+    const totalTRY = ___newMoney(tx);
+    if (!totalTRY) continue; // internal reallocation, not fresh money
+    const rateUSD = (tx.bmAtCost && tx.bmAtCost.usd) || tx.fxRate || tx.feeFxRate || RATES.usdtry || 1;
     const amount = totalTRY / rateUSD;
     CONTRIB.push({
       id: 'auto-' + tx.id,
@@ -905,7 +912,7 @@ function syncContribFromTransactions(){
       date: tx.date,
       amount,
       ccy: 'USD',
-      note: `${tx.code} ${tx.type} alımı (otomatik)`,
+      note: `${tx.code} ${tx.type} ${tx.side==='buy' && !tx.fromCash ? 'alımı' : 'işlem ücreti'} (otomatik)`,
       auto: true
     });
   }
@@ -947,7 +954,7 @@ function renderTransactions(){
       <td>${sideBadge}</td>
       <td class="num">${nf(tx.qty, tx.qty<10?4:0)}</td>
       <td class="num">${nf(tx.price, tx.price<100?2:0)}${tx.priceUSD>0?`<div class="muted" style="font-size:11px">${usdMoney(tx.priceUSD)}</div>`:''}</td>
-      <td class="num">${moneyTRY(total)}</td>
+      <td class="num">${moneyTRY(total)}${tx.fee>0?`<div class="muted" style="font-size:11px">ücret ${feeMoney(tx)}</div>`:''}</td>
       <td class="actions-td"><button class="rowbtn" data-tx-edit="${tx.id}">Düzenle</button> <button class="rowbtn sell" data-tx-del="${tx.id}">Sil</button></td>
     </tr>`;
   }).join('');
@@ -970,6 +977,7 @@ function openTxEdit(tid){
   document.getElementById('f_price').value = '';
   document.getElementById('f_date').value = tx.date;
   fillTradePrice(tx);
+  fillFee('f', tx);
   syncTypeUI();
   // Show side toggle, hide funding seg + "Güncel fiyat" row
   document.getElementById('txSideSeg').style.display = '';
@@ -985,7 +993,7 @@ function openTxDelete(tid){
   const tx = TRANSACTIONS.find(t => t.id === tid);
   if (!tx) return;
   txDeletingId = tid;
-  document.getElementById('txDeleteBox').innerHTML = `<div><b>${tx.code}</b> · ${tx.name||''}</div><div>${tx.date} · ${tx.side==='buy'?'Alış':'Satış'} · ${nf(tx.qty, tx.qty<10?4:0)} adet @ ${nf(tx.price,tx.price<100?2:0)} ₺</div><div>Toplam: <b>${moneyTRY(tx.qty*tx.price)}</b></div>`;
+  document.getElementById('txDeleteBox').innerHTML = `<div><b>${tx.code}</b> · ${tx.name||''}</div><div>${tx.date} · ${tx.side==='buy'?'Alış':'Satış'} · ${nf(tx.qty, tx.qty<10?4:0)} adet @ ${nf(tx.price,tx.price<100?2:0)} ₺</div><div>Toplam: <b>${moneyTRY(tx.qty*tx.price)}</b></div>${tx.fee>0?`<div>İşlem ücreti: <b>${feeMoney(tx)}</b></div>`:''}`;
   document.getElementById('txDeleteOverlay').classList.add('open');
 }
 
@@ -1080,8 +1088,8 @@ function ___closeDayPct(){
     let startQty=h.qty, bought=0, sold=0;
     for(const tx of TRANSACTIONS){
       if(`${tx.type}-${tx.code}-${tx.region||""}`!==h.id || tx.date<ref.date) continue;
-      if(tx.side==='buy'){ startQty-=tx.qty; bought+=tx.qty*tx.price; }
-      else { startQty+=tx.qty; sold+=tx.qty*tx.price; }
+      if(tx.side==='buy'){ startQty-=tx.qty; bought+=tx.qty*tx.price+(tx.fee||0); }
+      else { startQty+=tx.qty; sold+=tx.qty*tx.price-(tx.fee||0); }
     }
     const start=Math.max(startQty,0)*ref.prev+bought;
     base+=start;
@@ -1303,7 +1311,7 @@ function usdUnitCost(h){
   const txs = TRANSACTIONS.filter(t => t.type===h.type && t.code===h.code && (t.region||null)===(h.region||null));
   if (!txs.length || txs.some(t => !(t.priceUSD > 0))) return null;
   const algo = state.costMethod === 'wavg' ? ___wavgForCode : ___fifoForCode;
-  return algo(txs.map(t => ({...t, price:t.priceUSD}))).unitCost;
+  return algo(txs.map(t => ({...t, price:t.priceUSD, fee:t.feeUSD ?? (t.fee||0)/t.fxRate}))).unitCost;
 }
 const fxCache = {};
 async function fetchUsdTry(date){
@@ -1320,7 +1328,8 @@ const fxSeq = {f:0, s:0};
 function fxInfo(p){
   const qty=+gv(p+'_qty'), usd=+gv(p==='f'?'f_cost':'s_price'), fx=+gv(p+'_fx');
   document.getElementById(p+'_fxInfo').textContent =
-    qty>0&&usd>0&&fx>0 ? `Toplam ${usdMoney(qty*usd)} = ₺${nf(qty*usd*fx,2)}` : '';
+    tradeIsUsd(p)&&qty>0&&usd>0&&fx>0 ? `Toplam ${usdMoney(qty*usd)} = ₺${nf(qty*usd*fx,2)}` : '';
+  feeInfo(p);
 }
 // Fills the rate for the form's date. Resolves true if this call's rate was applied.
 async function loadFx(p){
@@ -1336,6 +1345,58 @@ async function loadFx(p){
   return !!rate;
 }
 function setFx(p, rate){ fxSeq[p]++; const i=document.getElementById(p+'_fx'); i.placeholder=''; i.value=rate; fxInfo(p); }
+
+/* ===== Trade fee =====
+   Entered in TRY or USD. tx.fee is always TRY; a USD fee also keeps feeUSD and feeFxRate. A USD fee and a
+   USD price share the form's rate field. */
+function tradeIsUsd(p){
+  if (p==='f') return formIsUsd();
+  const h=HOLDINGS.find(x=>x.id===sellingId);
+  return !!h && isUsdPriced(h.type, h.region);
+}
+function needsFx(p){ return tradeIsUsd(p) || gv(p+'_feeCcy')==='USD'; }
+function syncFxField(p){ document.getElementById(p+'_fxField').style.display=needsFx(p)?'':'none'; }
+function feeMoney(tx){ return tx.feeUSD>0 ? usdMoney(tx.feeUSD) : '₺'+nf(tx.fee,2); }
+function feeInfo(p){
+  const usd=gv(p+'_feeCcy')==='USD', amount=+gv(p+'_fee'), fee=amount*(usd?+gv(p+'_fx'):1);
+  document.getElementById(p+'_feeInfo').textContent =
+    fee>0 ? `Kasadan düşülecek: ${usd?usdMoney(amount)+' = ':''}₺${nf(fee,2)}` : 'Kasadaki nakitten düşülür.';
+}
+// Fills the fee fields from a trade; an empty fee starts in the trade's own currency.
+function fillFee(p, tx){
+  const hasFee=tx&&tx.fee>0;
+  document.getElementById(p+'_fee').value = hasFee ? (tx.feeUSD>0?tx.feeUSD:tx.fee) : '';
+  document.getElementById(p+'_feeCcy').value = (hasFee?tx.feeUSD>0:tradeIsUsd(p)) ? 'USD' : 'TRY';
+  // Without a USD price the rate belongs to the fee alone; clear what the previous form left there.
+  if (!tradeIsUsd(p)) setFx(p, hasFee && tx.feeUSD>0 ? tx.feeFxRate : '');
+  syncFxField(p); feeInfo(p);
+}
+// Fee fields for the trade in the form; null (after telling the user) when they are not usable.
+function readFee(p){
+  const amount=+gv(p+'_fee'), none={fee:undefined, feeUSD:undefined, feeFxRate:undefined};
+  if (amount<0){ toast("İşlem ücreti eksi olamaz"); return null; }
+  if (!amount) return none;
+  if (gv(p+'_feeCcy')!=='USD') return {...none, fee:amount};
+  const fx=+gv(p+'_fx');
+  if (!(fx>0)){ toast("Dolar ücreti için dolar kurunu gir"); return null; }
+  return {fee:amount*fx, feeUSD:amount, feeFxRate:fx};
+}
+// Runs save(feeNewMoney). When the wallet cannot cover the fee, asks first and counts the fee as new money.
+function settleFee(tx, oldTx, save){
+  if (!(tx.fee>0)){ save(undefined); return; }
+  if (oldTx && oldTx.fee===tx.fee){ save(oldTx.feeNewMoney); return; }
+  const wallet = CASH - (oldTx?___cashEffect(oldTx):0) + ___cashEffect({...tx, fee:0});
+  if (wallet + 0.005 >= tx.fee){ save(undefined); return; }
+  askCash(`Kasada <b>${moneyTRY(wallet)}</b> var ama işlem ücreti <b>${moneyTRY(tx.fee)}</b>. Ücreti kasadan düşmek yerine yeni para olarak sayalım mı?`,
+    'Ücreti yeni para say', ()=>save(true));
+}
+let cashConfirmAction=null;
+function askCash(html, button, action){
+  cashConfirmAction=action;
+  document.getElementById('cashConfirmMsg').innerHTML=html;
+  document.getElementById('cashConfirmContinue').textContent=button;
+  document.getElementById('cashConfirmOverlay').classList.add('open');
+}
 
 /* ===== add/edit holding ===== */
 let editingId=null;
@@ -1367,17 +1428,17 @@ function readTradePrice(){
 // The USD amount of a USD trade is known, so the trade's own rate is its dollar reference.
 function bmForTrade(bm, trade){ return trade.fxRate ? {...(bm||bmNow()), usd:trade.fxRate} : bm; }
 function fillTypeSelect(){document.getElementById('f_type').innerHTML=TYPE_ORDER.map(t=>`<option value="${t}">${TYPES[t].label}</option>`).join('')}
-function syncTypeUI(){const t=document.getElementById('f_type').value;document.getElementById('regionField').style.display=REGIONAL.includes(t)?'':'none';const tl={doviz:["Alış kuru (₺)","Güncel kur (₺) — opsiyonel"],altin:["Alış (₺/gr)","Güncel (₺/gr) — opsiyonel"]}[t]||["Birim maliyet (₺)","Güncel fiyat (₺) — opsiyonel"];const usd=formIsUsd();if(txEditingId&&editTxSide==='sell')tl[0]="Satış fiyatı (₺)";document.getElementById('f_costlbl').textContent=usd?tl[0].replace('₺','$'):tl[0];document.getElementById('f_pricelbl').textContent=usd?tl[1].replace('₺','$'):tl[1];document.getElementById('f_fxField').style.display=usd?'':'none';}
+function syncTypeUI(){const t=document.getElementById('f_type').value;document.getElementById('regionField').style.display=REGIONAL.includes(t)?'':'none';const tl={doviz:["Alış kuru (₺)","Güncel kur (₺) — opsiyonel"],altin:["Alış (₺/gr)","Güncel (₺/gr) — opsiyonel"]}[t]||["Birim maliyet (₺)","Güncel fiyat (₺) — opsiyonel"];const usd=formIsUsd();if(txEditingId&&editTxSide==='sell')tl[0]="Satış fiyatı (₺)";document.getElementById('f_costlbl').textContent=usd?tl[0].replace('₺','$'):tl[0];document.getElementById('f_pricelbl').textContent=usd?tl[1].replace('₺','$'):tl[1];if(!gv('f_fee'))document.getElementById('f_feeCcy').value=usd?'USD':'TRY';syncFxField('f');fxInfo('f');}
 // Type or market changed by hand: a newly shown rate field still needs its rate.
-function onMarketChange(){syncTypeUI();if(formIsUsd()&&!gv('f_fx'))loadFx('f');}
-function openAdd(){editingId=null;txEditingId=null;fxLegacy=null;document.getElementById('addTitle').textContent="Yatırım ekle";['f_code','f_name','f_qty','f_cost','f_price','f_date'].forEach(x=>document.getElementById(x).value='');document.getElementById('f_type').value='hisse';document.getElementById('f_region').value='yurtici';setFx('f','');syncTypeUI();fundingMode='new';document.getElementById('fundingSeg').style.display='';document.querySelectorAll('#fundingSeg button').forEach(b=>b.classList.toggle('active',b.dataset.fund==='new'));document.getElementById('cashBalLabel').textContent=`(${moneyTRY(CASH)})`;document.getElementById('txSideSeg').style.display='none';const fPriceField=document.getElementById('f_price').closest('.field')||document.getElementById('f_price').parentElement;if(fPriceField)fPriceField.style.display='';document.getElementById('addOverlay').classList.add('open');}
-function openEdit(hid){const h=HOLDINGS.find(x=>x.id===hid);if(!h)return;editingId=hid;txEditingId=null;document.getElementById('addTitle').textContent="Yatırım düzenle";document.getElementById('f_type').value=h.type;document.getElementById('f_region').value=h.region||'yurtici';document.getElementById('f_code').value=h.code;document.getElementById('f_name').value=h.name;document.getElementById('f_qty').value=h.qty;document.getElementById('f_price').value=isPending(h)?'':isUsdPriced(h.type,h.region)?usdStr(h.price/RATES.usdtry):h.price;document.getElementById('f_date').value=h.buyDate;fillTradePrice(TRANSACTIONS.find(x=>x.side==='buy'&&x.type===h.type&&x.code===h.code&&(x.region||null)===(h.region||null))||{type:h.type,region:h.region,price:h.unitCost});syncTypeUI();document.getElementById('fundingSeg').style.display='none';document.getElementById('addOverlay').classList.add('open');}
+function onMarketChange(){syncTypeUI();if(needsFx('f')&&!gv('f_fx'))loadFx('f');}
+function openAdd(){editingId=null;txEditingId=null;fxLegacy=null;document.getElementById('addTitle').textContent="Yatırım ekle";['f_code','f_name','f_qty','f_cost','f_price','f_date'].forEach(x=>document.getElementById(x).value='');document.getElementById('f_type').value='hisse';document.getElementById('f_region').value='yurtici';setFx('f','');fillFee('f');syncTypeUI();fundingMode='new';document.getElementById('fundingSeg').style.display='';document.querySelectorAll('#fundingSeg button').forEach(b=>b.classList.toggle('active',b.dataset.fund==='new'));document.getElementById('cashBalLabel').textContent=`(${moneyTRY(CASH)})`;document.getElementById('txSideSeg').style.display='none';const fPriceField=document.getElementById('f_price').closest('.field')||document.getElementById('f_price').parentElement;if(fPriceField)fPriceField.style.display='';document.getElementById('addOverlay').classList.add('open');}
+function openEdit(hid){const h=HOLDINGS.find(x=>x.id===hid);if(!h)return;editingId=hid;txEditingId=null;document.getElementById('addTitle').textContent="Yatırım düzenle";document.getElementById('f_type').value=h.type;document.getElementById('f_region').value=h.region||'yurtici';document.getElementById('f_code').value=h.code;document.getElementById('f_name').value=h.name;document.getElementById('f_qty').value=h.qty;document.getElementById('f_price').value=isPending(h)?'':isUsdPriced(h.type,h.region)?usdStr(h.price/RATES.usdtry):h.price;document.getElementById('f_date').value=h.buyDate;const tx=TRANSACTIONS.find(x=>x.side==='buy'&&x.type===h.type&&x.code===h.code&&(x.region||null)===(h.region||null));fillTradePrice(tx||{type:h.type,region:h.region,price:h.unitCost});fillFee('f',tx);syncTypeUI();document.getElementById('fundingSeg').style.display='none';document.getElementById('addOverlay').classList.add('open');}
 function gv(id){return document.getElementById(id).value.trim()}
 function ___finalizeBuy(tx, fromCash) {
   TRANSACTIONS.push(tx);
-  const totalCost = tx.qty * tx.price;
+  const fromWallet = -___cashEffect(tx);
   recomputeFromTransactions(); // derives CASH (fromCash wallet use) + daily history (new-money flow) + today snapshot
-  toast(fromCash ? `${moneyTRY(totalCost)} kasadan kullanıldı` : "Yatırım eklendi");
+  toast(fromCash ? `${moneyTRY(fromWallet)} kasadan kullanıldı` : fromWallet > 0 ? `Yatırım eklendi · ${moneyTRY(fromWallet)} ücret kasadan düşüldü` : "Yatırım eklendi");
   closeModal('addOverlay');
   save();
   renderTab();
@@ -1561,7 +1622,6 @@ function renderHistory(){
   const sortedDesc = ascAll.slice().reverse();
   ___renderHistoryTable(sortedDesc);
 }
-let pendingTx = null;
 document.getElementById('saveAdd').onclick = ()=>{
   const t=gv('f_type'), code=gv('f_code').toUpperCase(), name=gv('f_name')||code;
   const qty=+gv('f_qty'), trade=readTradePrice(), buyDate=gv('f_date')||new Date().toISOString().slice(0,10);
@@ -1569,24 +1629,25 @@ document.getElementById('saveAdd').onclick = ()=>{
   const price=pr===''?null:+pr*(formIsUsd()?RATES.usdtry:1);
   const region=REGIONAL.includes(t)?gv('f_region'):null;
   if (!code||!qty||!trade){ alert(formIsUsd()?"Kod, adet, dolar fiyatı ve dolar kuru zorunlu.":"Kod, adet ve maliyet zorunlu."); return; }
+  const fee=readFee('f');
+  if (!fee) return;
 
   if (txEditingId) {
     const tx = TRANSACTIONS.find(x => x.id === txEditingId);
     if (!tx) { txEditingId = null; closeModal('addOverlay'); return; }
-    Object.assign(tx, {
-      side: editTxSide,
-      type: t, region, code, name,
-      qty, ...trade, date: buyDate
+    const changes = { side: editTxSide, type: t, region, code, name, qty, ...trade, ...fee, date: buyDate };
+    settleFee({ ...tx, ...changes }, tx, feeNewMoney => {
+      Object.assign(tx, changes, { feeNewMoney });
+      // For BUY tx, ensure bmAtCost exists
+      if (tx.side === 'buy' && !tx.bmAtCost) tx.bmAtCost = { ...bmNow() };
+      if (tx.side === 'buy') tx.bmAtCost = bmForTrade(tx.bmAtCost, trade);
+      txEditingId = null;
+      recomputeFromTransactions();
+      closeModal('addOverlay');
+      save();
+      renderTab();
+      toast("İşlem güncellendi");
     });
-    // For BUY tx, ensure bmAtCost exists
-    if (tx.side === 'buy' && !tx.bmAtCost) tx.bmAtCost = { ...bmNow() };
-    if (tx.side === 'buy') tx.bmAtCost = bmForTrade(tx.bmAtCost, trade);
-    txEditingId = null;
-    recomputeFromTransactions();
-    closeModal('addOverlay');
-    save();
-    renderTab();
-    toast("İşlem güncellendi");
     return;
   }
 
@@ -1599,41 +1660,44 @@ document.getElementById('saveAdd').onclick = ()=>{
     }
     const tx = TRANSACTIONS.find(x => x.side === "buy" && x.type === h.type && x.code === h.code && (x.region || null) === (h.region || null));
     if (!tx) { toast("İşlem bulunamadı"); return; }
-    Object.assign(tx, { type: t, region, code, name, qty, ...trade, date: buyDate, bmAtCost: bmForTrade(tx.bmAtCost, trade) });
-    recomputeFromTransactions();
-    if (price !== null) {
-      const newPos = HOLDINGS.find(x => x.id === `${t}-${code}-${region || ""}`);
-      if (newPos) newPos.price = price;
-    }
-    closeModal('addOverlay');
-    save();
-    renderTab();
-    toast("Yatırım güncellendi");
+    const changes = { type: t, region, code, name, qty, ...trade, ...fee, date: buyDate, bmAtCost: bmForTrade(tx.bmAtCost, trade) };
+    settleFee({ ...tx, ...changes }, tx, feeNewMoney => {
+      Object.assign(tx, changes, { feeNewMoney });
+      recomputeFromTransactions();
+      if (price !== null) {
+        const newPos = HOLDINGS.find(x => x.id === `${t}-${code}-${region || ""}`);
+        if (newPos) newPos.price = price;
+      }
+      closeModal('addOverlay');
+      save();
+      renderTab();
+      toast("Yatırım güncellendi");
+    });
     return;
   }
 
   const newTx = {
     id: id(), date: buyDate, side: "buy",
     type: t, region, code, name,
-    qty, ...trade,
+    qty, ...trade, ...fee,
     fromCash: fundingMode === "cash",
     bmAtCost: bmForTrade(bmNow(), trade)
   };
-  const totalCost = qty * newTx.price;
-  if (fundingMode === 'cash'){
-    if (CASH >= totalCost){ ___finalizeBuy(newTx, true); return; }
-    pendingTx = newTx;
-    document.getElementById('cashConfirmMsg').innerHTML = `Kasada <b>${moneyTRY(CASH)}</b> var ama <b>${moneyTRY(totalCost)}</b> gerekiyor. Yeni yatırım olarak (kasaya dokunmadan) ekleyelim mi?`;
-    document.getElementById('cashConfirmOverlay').classList.add('open');
+  const add = tx => {
+    ___finalizeBuy(tx, tx.fromCash);
+    // Optional: if user provided "Güncel fiyat" (price), set it on the freshly created position
+    if (price !== null) {
+      const newPos = HOLDINGS.find(x => x.id === `${t}-${code}-${region || ""}`);
+      if (newPos) { newPos.price = price; save(); renderTab(); }
+    }
+  };
+  const needed = -___cashEffect(newTx);
+  if (newTx.fromCash && CASH < needed){
+    askCash(`Kasada <b>${moneyTRY(CASH)}</b> var ama ${newTx.fee ? 'ücret dahil ' : ''}<b>${moneyTRY(needed)}</b> gerekiyor. Yeni yatırım olarak (kasaya dokunmadan) ekleyelim mi?`,
+      'Yeni yatırım olarak ekle', ()=> add({ ...newTx, fromCash: false, feeNewMoney: newTx.fee ? true : undefined }));
     return;
   }
-  ___finalizeBuy(newTx, false);
-
-  // Optional: if user provided "Güncel fiyat" (price), set it on the freshly created position
-  if (price !== null) {
-    const newPos = HOLDINGS.find(x => x.id === `${t}-${code}-${region || ""}`);
-    if (newPos) { newPos.price = price; save(); renderTab(); }
-  }
+  settleFee(newTx, null, feeNewMoney => add({ ...newTx, feeNewMoney }));
 };
 
 /* ===== sell ===== */
@@ -1649,7 +1713,8 @@ function openSell(hid){
   document.getElementById('s_pricelbl').textContent=usd?'Satış fiyatı ($)':'Satış fiyatı (₺)';
   document.getElementById('s_price').value=usd?usdStr(h.price/RATES.usdtry):h.price;
   document.getElementById('s_date').value=new Date().toISOString().slice(0,10);
-  document.getElementById('s_fxField').style.display=usd?'':'none';
+  setFx('s','');
+  fillFee('s');
   if(usd)loadFx('s');
   document.getElementById('sellOverlay').classList.add('open');
 }
@@ -1665,18 +1730,22 @@ document.getElementById('confirmSell').onclick=()=>{
   if (qty > h.qty + 1e-9) { toast(`Mevcut ${nf(h.qty,h.qty<10?4:0)}, fazlasını satamazsın`); return; }
   if (!(entered > 0)) { toast("Fiyat > 0 olmalı"); return; }
   if (!(fx > 0)) { toast("Dolar kurunu gir"); return; }
+  const fee = readFee('s');
+  if (!fee) return;
   const sellTx = {
     id: id(), date,
     side: "sell",
     type: h.type, region: h.region, code: h.code, name: h.name,
-    qty, price, ...(usd ? { priceUSD: entered, fxRate: fx } : {})
+    qty, price, ...(usd ? { priceUSD: entered, fxRate: fx } : {}), ...fee
   };
-  TRANSACTIONS.push(sellTx);
-  recomputeFromTransactions(); // proceeds enter CASH via ledger; history/today re-derived
-  closeModal('sellOverlay');
-  save();
-  renderTab();
-  toast(`${h.code} · ${nf(qty,qty<10?4:0)} adet satıldı · ${moneyTRY(qty*price)} nakde eklendi`);
+  settleFee(sellTx, null, feeNewMoney => {
+    TRANSACTIONS.push({ ...sellTx, feeNewMoney });
+    recomputeFromTransactions(); // proceeds enter CASH via ledger; history/today re-derived
+    closeModal('sellOverlay');
+    save();
+    renderTab();
+    toast(`${h.code} · ${nf(qty,qty<10?4:0)} adet satıldı · ${moneyTRY(___cashEffect({ ...sellTx, feeNewMoney }))} nakde eklendi`);
+  });
 };
 
 /* ===== update ===== */
@@ -1882,10 +1951,14 @@ document.getElementById('openContrib').onclick=()=>openContrib(null);
 document.getElementById('openGoal').onclick=()=>openGoal(null);
 document.getElementById('f_type').onchange=onMarketChange;
 document.getElementById('f_region').onchange=onMarketChange;
-document.getElementById('f_date').onchange=()=>{if(formIsUsd())loadFx('f');};
-document.getElementById('s_date').onchange=()=>{const h=HOLDINGS.find(x=>x.id===sellingId);if(h&&isUsdPriced(h.type,h.region))loadFx('s');};
+document.getElementById('f_date').onchange=()=>{if(needsFx('f'))loadFx('f');else setFx('f','');};
+document.getElementById('s_date').onchange=()=>{if(needsFx('s'))loadFx('s');else setFx('s','');};
 ['f_qty','f_cost','s_qty','s_price'].forEach(i=>document.getElementById(i).addEventListener('input',()=>fxInfo(i[0])));
 ['f','s'].forEach(p=>document.getElementById(p+'_fx').addEventListener('input',()=>{fxSeq[p]++;fxInfo(p);}));
+['f','s'].forEach(p=>{
+  document.getElementById(p+'_fee').addEventListener('input',()=>feeInfo(p));
+  document.getElementById(p+'_feeCcy').onchange=()=>{syncFxField(p);if(needsFx(p)&&!gv(p+'_fx'))loadFx(p);else feeInfo(p);};
+});
 document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));
 
 /* ===== cash + funding ===== */
@@ -1927,10 +2000,10 @@ document.getElementById('cashWithdrawBtn').onclick = ()=>{
   toast(`−${moneyTRY(v)} nakit çıkarıldı`);
 };
 document.getElementById('cashConfirmContinue').onclick = ()=>{
-  if (!pendingTx) return;
-  ___finalizeBuy(pendingTx, false);
-  pendingTx = null;
+  const action = cashConfirmAction;
+  cashConfirmAction = null;
   closeModal('cashConfirmOverlay');
+  if (action) action();
 };
 
 const __costSel = document.getElementById('costMethodSel');
