@@ -36,3 +36,28 @@ export async function fetchYahooQuote(symbol: string): Promise<YahooQuote> {
       : {}),
   };
 }
+
+const DAY_SEC = 86400;
+// Yahoo stamps daily FX bars at midnight London time: 00:00 UTC in winter, 23:00 UTC
+// of the day before in summer. Two hours later is the bar's own date in both cases.
+const FX_BAR_SHIFT_SEC = 2 * 3600;
+
+/** USD/TRY close on `date` (YYYY-MM-DD), or on the last trading day before it. */
+export async function fetchUsdTryClose(date: string): Promise<{ rate: number; rateDate: string }> {
+  const day = Date.parse(`${date}T00:00:00Z`) / 1000;
+  const url = `${YAHOO_BASE}/TRY=X?period1=${day - 10 * DAY_SEC}&period2=${day + 2 * DAY_SEC}&interval=1d`;
+  const res = await fetch(url, { headers: { "user-agent": "portfoy-api/1.0" } });
+  if (!res.ok) throw new Error(`yahoo_http_${res.status}`);
+  const data = (await res.json()) as {
+    chart: { result: Array<{ timestamp?: number[]; indicators: { quote: Array<{ close?: Array<number | null> }> } }> | null };
+  };
+  const result = data.chart.result?.[0];
+  const closes = result?.indicators.quote[0]?.close ?? [];
+  const stamps = result?.timestamp ?? [];
+  for (let i = stamps.length - 1; i >= 0; i--) {
+    const rateDate = new Date((stamps[i] + FX_BAR_SHIFT_SEC) * 1000).toISOString().slice(0, 10);
+    const rate = closes[i];
+    if (rate && rateDate <= date) return { rate, rateDate };
+  }
+  throw new Error("rate_not_found");
+}
