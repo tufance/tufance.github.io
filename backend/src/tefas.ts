@@ -1,9 +1,11 @@
+import type { TefasQuote } from "./types";
+
 // TEFAS migrated to a Next.js app in 2026. The old /api/DB/BindHistoryInfo endpoint
 // was disabled (HTTP 404 ERR-006). The new endpoint is the Next.js proxy route that
 // forwards to tefasws.takasbank.com.tr/fug/fonport/portal/service.
 const TEFAS_URL = "https://www.tefas.gov.tr/api/funds/fonFiyatBilgiGetir";
 
-export async function fetchTefasFund(code: string): Promise<number> {
+export async function fetchTefasFund(code: string): Promise<TefasQuote> {
   const res = await fetch(TEFAS_URL, {
     method: "POST",
     headers: {
@@ -23,5 +25,11 @@ export async function fetchTefasFund(code: string): Promise<number> {
     resultList: Array<{ tarih: string; fiyat: number }>;
   };
   if (!data.resultList?.length) throw new Error("fund_not_found");
-  return data.resultList[data.resultList.length - 1].fiyat;
+  const latest = data.resultList[data.resultList.length - 1];
+  const previous = data.resultList.filter((r) => r.tarih !== latest.tarih && r.fiyat > 0).pop();
+  return {
+    price: latest.fiyat,
+    priceDate: latest.tarih.slice(0, 10),
+    ...(previous ? { prevClose: previous.fiyat } : {}),
+  };
 }

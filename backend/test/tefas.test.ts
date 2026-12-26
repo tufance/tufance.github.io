@@ -18,7 +18,16 @@ describe("fetchTefasFund", () => {
       )
     );
     const price = await fetchTefasFund("AFA");
-    expect(price).toBe(3.05);
+    expect(price).toEqual({ price: 3.05, prevClose: 3.04, priceDate: "2026-06-24" });
+  });
+
+  it("omits prevClose when the fund has a single price", async () => {
+    server.use(
+      http.post("https://www.tefas.gov.tr/api/funds/fonFiyatBilgiGetir", () =>
+        HttpResponse.json({ errorCode: null, errorMessage: null, resultList: [{ tarih: "2026-06-24", fiyat: 1 }] })
+      )
+    );
+    expect(await fetchTefasFund("NEW")).toEqual({ price: 1, priceDate: "2026-06-24" });
   });
 
   it("throws fund_not_found when resultList is empty", async () => {

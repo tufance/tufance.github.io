@@ -26,21 +26,26 @@ async function handlePrices(request: Request): Promise<Response> {
 
   const errors: Record<string, string> = {};
   let rates: Rates | null = null;
-  try { rates = await buildRates(fetchYahooQuote); }
+  let prevRates: Rates | null = null;
+  try { ({ rates, previous: prevRates } = await buildRates(fetchYahooQuote)); }
   catch (e) { errors._rates = (e as Error).message || "upstream_error"; }
 
   const [yahooResults, tefasResults] = await Promise.all([
     Promise.allSettled(yahooSymbols.map(sym => fetchYahooQuote(sym).then(q => [sym, q] as const))),
-    Promise.allSettled(tefasFunds.map(code => fetchTefasFund(code).then(p => [code, p] as const))),
+    Promise.allSettled(tefasFunds.map(code => fetchTefasFund(code).then(q => [code, q] as const))),
   ]);
 
   const prices: Record<string, PriceEntry> = {};
   for (const r of yahooResults) {
     if (r.status === "fulfilled") {
       const [sym, q] = r.value;
-      const entry: PriceEntry = { price: q.price, currency: q.currency, source: "yahoo" };
+      const entry: PriceEntry = { price: q.price, currency: q.currency, source: "yahoo", prevClose: q.prevClose, priceDate: q.priceDate };
       if (q.currency === "USD" && rates) entry.tryEquiv = q.price * rates.usdtry;
       else if (q.currency === "EUR" && rates) entry.tryEquiv = q.price * rates.eurtry;
+      if (q.prevClose !== undefined && prevRates) {
+        if (q.currency === "USD") entry.prevTryEquiv = q.prevClose * prevRates.usdtry;
+        else if (q.currency === "EUR") entry.prevTryEquiv = q.prevClose * prevRates.eurtry;
+      }
       prices[sym] = entry;
     } else {
       const sym = yahooSymbols[yahooResults.indexOf(r)];
@@ -49,15 +54,15 @@ async function handlePrices(request: Request): Promise<Response> {
   }
   for (const r of tefasResults) {
     if (r.status === "fulfilled") {
-      const [code, p] = r.value;
-      prices[code] = { price: p, currency: "TRY", source: "tefas" };
+      const [code, q] = r.value;
+      prices[code] = { ...q, currency: "TRY", source: "tefas" };
     } else {
       const code = tefasFunds[tefasResults.indexOf(r)];
       errors[code] = (r.reason?.message as string) ?? "upstream_error";
     }
   }
 
-  const body: PricesResponse = { updatedAt: new Date().toISOString(), rates, prices, errors };
+  const body: PricesResponse = { updatedAt: new Date().toISOString(), rates, prevRates, prices, errors };
   return jsonResponse(body, 200, { "cache-control": "public, max-age=60" });
 }
 

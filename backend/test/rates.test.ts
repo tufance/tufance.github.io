@@ -18,7 +18,7 @@ describe("buildRates", () => {
       return q;
     });
 
-    const rates = await buildRates(yahoo);
+    const { rates, previous } = await buildRates(yahoo);
 
     expect(rates.usdtry).toBe(46.46);
     expect(rates.eurtry).toBe(52.95);
@@ -28,6 +28,16 @@ describe("buildRates", () => {
     expect(rates.ethTRY).toBe(1745 * 46.46);
 
     expect(yahoo).toHaveBeenCalledTimes(6);
+    expect(previous).toBeNull();
+  });
+
+  it("builds previous-close rates with the previous close of the dollar", async () => {
+    const prev: Record<string, number> = {
+      "TRY=X": 40, "EURTRY=X": 50, "GC=F": 3110.35, "BTC-USD": 1000, "ETH-USD": 100, "XU100.IS": 9000,
+    };
+    const { previous } = await buildRates(async (s) => ({ price: 1, currency: "USD", prevClose: prev[s] }));
+    expect(previous).toMatchObject({ usdtry: 40, eurtry: 50, btcTRY: 40000, ethTRY: 4000, bist100: 9000 });
+    expect(previous!.gramAltin).toBeCloseTo(4000, 6);
   });
 
   it("propagates failure if usdtry fails (rates unusable without it)", async () => {

@@ -27,6 +27,25 @@ describe("fetchYahooQuote", () => {
     expect(quote).toEqual({ price: 332.0, currency: "TRY" });
   });
 
+  it("returns the previous close and the trading day in exchange time", async () => {
+    server.use(
+      http.get("https://query1.finance.yahoo.com/v8/finance/chart/AAPL", () =>
+        HttpResponse.json({
+          chart: {
+            result: [{ meta: {
+              regularMarketPrice: 345.67, currency: "USD", previousClose: 342.43,
+              regularMarketTime: Date.UTC(2026, 11, 25, 1) / 1000, gmtoffset: -18000,
+            } }],
+            error: null,
+          },
+        })
+      )
+    );
+    expect(await fetchYahooQuote("AAPL")).toEqual({
+      price: 345.67, currency: "USD", prevClose: 342.43, priceDate: "2026-12-24",
+    });
+  });
+
   it("throws symbol_not_found when Yahoo returns empty result", async () => {
     server.use(
       http.get("https://query1.finance.yahoo.com/v8/finance/chart/XYZ.IS", () =>
