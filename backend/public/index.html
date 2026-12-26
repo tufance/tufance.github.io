@@ -649,6 +649,7 @@ const GCCY=["USD","TRY","EUR"]; // tasarruf/hedef/projeksiyon para birimleri
 let HOLDINGS=[],SNAPS=[],CASH=0,SALES=[];
 let TRANSACTIONS=[];
 let DAILY_HISTORY=[]; // {date:"YYYY-MM-DD", value, cashFlow, netInvested, synthetic?}
+let DAY_REF={}; // holding id -> {prev,date}: previous close in TRY and the trading day of the current price (from /prices, not saved)
 let CASH_OPS=[]; // {id,date,amount,kind:'deposit'|'withdraw'|'opening',note} — dated external cash ledger
 let CONTRIB=[];           // {id,ym,amount,ccy,note}
 let SAV_TARGET={amount:1000,ccy:"USD"};
@@ -1067,8 +1068,28 @@ function periodReturn(days){
   if(past==null || !(past>0)) return null;
   return (last-past)/past*100;
 }
-// 1G: elle fiyat düzenlemesinden gelen dayPct 0 ise, kayıtlı değer serisinden son 1 günlük getiriyi kullan.
-function dayReturnPct(){ const d=portfolioDayPct(); if(Math.abs(d)>1e-9) return d; const r=periodReturn(1); return r==null?0:r; }
+// Gerçek 1G: her varlığın önceki kapanışına göre TL değişimi. Önceki kapanıştan sonra alınan/satılan
+// miktar o kapanışla değil kendi işlem fiyatıyla karşılaştırılır. Önceki kapanışı bilinmeyen varlıklar
+// hesaba katılmaz; hiçbiri bilinmiyorsa null döner.
+function ___closeDayPct(){
+  let pnl=0, base=0;
+  for(const h of HOLDINGS){
+    const ref=DAY_REF[h.id];
+    if(!ref || isPending(h)) continue;
+    let startQty=h.qty, bought=0, sold=0;
+    for(const tx of TRANSACTIONS){
+      if(`${tx.type}-${tx.code}-${tx.region||""}`!==h.id || tx.date<ref.date) continue;
+      if(tx.side==='buy'){ startQty-=tx.qty; bought+=tx.qty*tx.price; }
+      else { startQty+=tx.qty; sold+=tx.qty*tx.price; }
+    }
+    const start=Math.max(startQty,0)*ref.prev+bought;
+    base+=start;
+    pnl+=h.qty*h.price+sold-start;
+  }
+  return base>0 ? pnl/base*100 : null;
+}
+// Önceki kapanış yoksa: elle fiyat düzenlemesinden gelen dayPct 0 ise, kayıtlı değer serisinden son 1 günlük getiriyi kullan.
+function dayReturnPct(){ const c=___closeDayPct(); if(c!=null) return c; const d=portfolioDayPct(); if(Math.abs(d)>1e-9) return d; const r=periodReturn(1); return r==null?0:r; }
 
 /* ===== savings compute ===== */
 function ymNow(){return new Date().toISOString().slice(0,7)}
@@ -1715,13 +1736,13 @@ function ___buildSymbolKey(h){
   return h.code;
 }
 
-function ___rateForHolding(h){
+function ___rateForHolding(h, R=RATES){
   // Döviz/altın/kripto fiyatları RATES'ten gelir; Yahoo'ya tek başına "USD" gönderilmez.
-  if (h.type === "doviz" && h.code === "USD") return RATES.usdtry;
-  if (h.type === "doviz" && h.code === "EUR") return RATES.eurtry;
-  if (h.type === "altin") return RATES.gramAltin;
-  if (h.type === "kripto" && h.code === "BTC") return RATES.btcTRY;
-  if (h.type === "kripto" && h.code === "ETH") return RATES.ethTRY;
+  if (h.type === "doviz" && h.code === "USD") return R.usdtry;
+  if (h.type === "doviz" && h.code === "EUR") return R.eurtry;
+  if (h.type === "altin") return R.gramAltin;
+  if (h.type === "kripto" && h.code === "BTC") return R.btcTRY;
+  if (h.type === "kripto" && h.code === "ETH") return R.ethTRY;
   return null;
 }
 
@@ -1744,13 +1765,23 @@ async function autoRefreshPrices(){
   if (data.rates){
     Object.assign(RATES, data.rates);
   }
+  const dayRef = {};
   for (const h of HOLDINGS){
     const fromRates = ___rateForHolding(h);
-    if (fromRates != null){ h.price = fromRates; continue; }
+    if (fromRates != null){
+      h.price = fromRates;
+      const prev = data.prevRates && ___rateForHolding(h, data.prevRates);
+      if (prev > 0) dayRef[h.id] = { prev, date: ___todayISO() };
+      continue;
+    }
     const k = ___buildSymbolKey(h);
     const p = data.prices?.[k];
-    if (p) h.price = p.tryEquiv ?? p.price;
+    if (!p) continue;
+    h.price = p.tryEquiv ?? p.price;
+    const prev = p.tryEquiv != null ? p.prevTryEquiv : p.prevClose;
+    if (prev > 0 && p.priceDate) dayRef[h.id] = { prev, date: p.priceDate };
   }
+  DAY_REF = dayRef;
   state.lastUpdate = data.updatedAt
     ? new Date(data.updatedAt).toLocaleString('tr-TR',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'})
     : state.lastUpdate;
