@@ -1651,9 +1651,12 @@ document.getElementById('saveAdd').onclick = ()=>{
     const tx = TRANSACTIONS.find(x => x.id === txEditingId);
     if (!tx) { txEditingId = null; closeModal('addOverlay'); return; }
     const edited = { side: editTxSide, type: t, region, code, name, qty, ...trade, ...fee, date: buyDate };
-    // The saved withholding stays unless the edit changes what it was computed from.
+    // The saved withholding stays unless the edit changes what it was computed from: the sale itself, or a move
+    // to another asset that is held. A corrected code with no trades of its own yet keeps the saved amount.
     const sameSale = ['side','type','qty','price','fee','date'].every(k => (tx[k] ?? null) === (edited[k] ?? null));
-    const changes = { ...edited, ...(sameSale ? {} : ___withholding({ ...tx, ...edited }, tx.taxRate)) };
+    const moved = tx.code !== code || (tx.region || "") !== (region || "");
+    const movedToHeld = moved && HOLDINGS.some(h => h.type === t && h.code === code && (h.region || "") === (region || ""));
+    const changes = { ...edited, ...(sameSale && !movedToHeld ? {} : ___withholding({ ...tx, ...edited }, tx.taxRate)) };
     settleFee({ ...tx, ...changes }, tx, feeNewMoney => {
       Object.assign(tx, changes, { feeNewMoney });
       // For BUY tx, ensure bmAtCost exists
