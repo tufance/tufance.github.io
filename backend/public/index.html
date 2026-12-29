@@ -1651,7 +1651,9 @@ document.getElementById('saveAdd').onclick = ()=>{
     const tx = TRANSACTIONS.find(x => x.id === txEditingId);
     if (!tx) { txEditingId = null; closeModal('addOverlay'); return; }
     const edited = { side: editTxSide, type: t, region, code, name, qty, ...trade, ...fee, date: buyDate };
-    const changes = { ...edited, ...___withholding({ ...tx, ...edited }, tx.taxRate) };
+    // The saved withholding stays unless the edit changes what it was computed from.
+    const sameSale = ['side','type','qty','price','fee','date'].every(k => (tx[k] ?? null) === (edited[k] ?? null));
+    const changes = { ...edited, ...(sameSale ? {} : ___withholding({ ...tx, ...edited }, tx.taxRate)) };
     settleFee({ ...tx, ...changes }, tx, feeNewMoney => {
       Object.assign(tx, changes, { feeNewMoney });
       // For BUY tx, ensure bmAtCost exists
@@ -1749,10 +1751,13 @@ function readSellTaxRate(h){
   return rate;
 }
 // The sale a sell trade produces among the other trades of its asset, under the selected cost method.
+// A saved trade keeps its place in the ledger, so trades of the same date are replayed in the saved order.
 function ___saleOf(tx){
-  const txs = TRANSACTIONS.filter(t => t.id !== tx.id && t.type === tx.type && t.code === tx.code && (t.region || "") === (tx.region || ""));
+  const at = TRANSACTIONS.findIndex(t => t.id === tx.id);
+  const all = at < 0 ? TRANSACTIONS.concat(tx) : TRANSACTIONS.map((t, i) => i === at ? tx : t);
+  const txs = all.filter(t => t.type === tx.type && t.code === tx.code && (t.region || "") === (tx.region || ""));
   const algo = (state.costMethod || "fifo") === "fifo" ? ___fifoForCode : ___wavgForCode;
-  return algo(txs.concat(tx)).sales.find(x => x.txId === tx.id);
+  return algo(txs).sales.find(x => x.txId === tx.id);
 }
 // taxRate and tax to save on a trade: the withholding of a fund sale, nothing on any other trade.
 function ___withholding(tx, taxRate){
