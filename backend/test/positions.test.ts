@@ -138,6 +138,39 @@ describe("computePositions", () => {
   });
 });
 
+describe("withholding tax on a sale", () => {
+  const buys = [buy("2026-01-01", 100, 10), buy("2026-02-01", 100, 20)];
+
+  it("fifo: takes the rate from the gain of the lots sold", () => {
+    const [sale] = fifoForCode([...buys, { ...sell("2026-03-01", 100, 30), taxRate: 15 }]).sales;
+    expect(sale.pnl).toBe(2000);
+    expect(sale.tax).toBe(300);
+    expect(sale.net).toBe(2700);
+  });
+
+  it("wavg: takes the rate from the gain over the average cost", () => {
+    const [sale] = wavgForCode([...buys, { ...sell("2026-03-01", 100, 30), taxRate: 15 }]).sales;
+    expect(sale.pnl).toBe(1500);
+    expect(sale.tax).toBe(225);
+    expect(sale.net).toBe(2775);
+  });
+
+  it("the gain is counted after the sell fee", () => {
+    const [sale] = fifoForCode([...buys, { ...sell("2026-03-01", 100, 30), fee: 100, taxRate: 10 }]).sales;
+    expect(sale.tax).toBe(190);
+    expect(sale.net).toBe(2710);
+  });
+
+  it("withholds nothing on a loss, at rate 0 or with no rate", () => {
+    const loss = fifoForCode([...buys, { ...sell("2026-03-01", 100, 5), taxRate: 15 }]).sales[0];
+    const zero = fifoForCode([...buys, { ...sell("2026-03-01", 100, 30), taxRate: 0 }]).sales[0];
+    const none = fifoForCode([...buys, sell("2026-03-01", 100, 30)]).sales[0];
+    expect([loss.tax, zero.tax, none.tax]).toEqual([0, 0, 0]);
+    expect(none.net).toBe(none.proceeds);
+    expect(none.taxRate).toBe(0);
+  });
+});
+
 describe("trade fees", () => {
   const txs = [
     { ...buy("2026-01-01", 100, 50), fee: 100 },

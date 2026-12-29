@@ -18,10 +18,13 @@ export interface Transaction {
   feeFxRate?: number;
   /** The fee was paid with new money because the cash wallet could not cover it. */
   feeNewMoney?: boolean;
+  /** Withholding tax rate (percent) on the gain of a fund sale. */
+  taxRate?: number;
   bmAtCost?: { gold: number; usd: number; bist: number } | null;
 }
 
 export interface Sale {
+  txId: string;
   date: string;
   code: string;
   name: string;
@@ -29,6 +32,11 @@ export interface Sale {
   price: number;
   proceeds: number;
   pnl: number;
+  taxRate: number;
+  /** Withheld from the gain; never reaches the cash wallet. */
+  tax: number;
+  /** Proceeds after the fee and the withholding. */
+  net: number;
 }
 
 export interface Position {
@@ -66,6 +74,13 @@ function unitCostWithFee(tx: Transaction): number {
   return tx.fee ? tx.price + tx.fee / tx.qty : tx.price;
 }
 
+/** Withholding tax on a fund sale: a share of the realized gain, nothing on a loss. */
+export function saleTax(pnl: number, taxRate: number | undefined): number {
+  const rate = Number(taxRate);
+  if (!(rate > 0) || !(pnl > 0)) return 0;
+  return pnl * Math.min(rate, 100) / 100;
+}
+
 export function fifoForCode(txs: Transaction[]): CodeResult {
   const sorted = txs.slice().sort(byDate);
   const lots: Array<{ qty: number; price: number; date: string; bm: { gold: number; usd: number; bist: number } | null }> = [];
@@ -91,9 +106,11 @@ export function fifoForCode(txs: Transaction[]): CodeResult {
       const proceeds = consumed * tx.price - (tx.fee ?? 0);
       const pnl = proceeds - costRemoved;
       realizedPnL += pnl;
+      const tax = saleTax(pnl, tx.taxRate);
       sales.push({
-        date: tx.date, code: tx.code, name: tx.name,
+        txId: tx.id, date: tx.date, code: tx.code, name: tx.name,
         qty: tx.qty, price: tx.price, proceeds, pnl,
+        taxRate: tx.taxRate ?? 0, tax, net: proceeds - tax,
       });
     }
   }
@@ -143,9 +160,11 @@ export function wavgForCode(txs: Transaction[]): CodeResult {
         qty = 0;
         totalCost = 0;
       }
+      const tax = saleTax(pnl, tx.taxRate);
       sales.push({
-        date: tx.date, code: tx.code, name: tx.name,
+        txId: tx.id, date: tx.date, code: tx.code, name: tx.name,
         qty: tx.qty, price: tx.price, proceeds, pnl,
+        taxRate: tx.taxRate ?? 0, tax, net: proceeds - tax,
       });
     }
   }
