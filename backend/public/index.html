@@ -680,6 +680,8 @@ const POS_EPS = 1e-9;
 function ___unitCostWithFee(tx){ return tx.fee ? tx.price + tx.fee / tx.qty : tx.price; }
 
 // Withholding tax on a fund sale: a share of the realized gain, nothing on a loss.
+// The amount is fixed on the trade (tx.tax) when the sale is saved or edited, like the money the bank kept:
+// a later change of cost method or an earlier-dated trade does not move it. Only an unsaved sale derives it here.
 function ___saleTax(pnl, taxRate){
   const rate = Number(taxRate);
   if (!(rate > 0) || !(pnl > 0)) return 0;
@@ -708,7 +710,7 @@ function ___fifoForCode(txs){
       const proceeds = consumed * tx.price - (tx.fee || 0);
       const pnl = proceeds - costRemoved;
       realizedPnL += pnl;
-      const tax = ___saleTax(pnl, tx.taxRate);
+      const tax = tx.tax ?? ___saleTax(pnl, tx.taxRate);
       sales.push({txId: tx.id, date: tx.date, code: tx.code, name: tx.name, qty: tx.qty, price: tx.price, proceeds, pnl, taxRate: tx.taxRate ?? 0, tax, net: proceeds - tax});
     }
   }
@@ -744,7 +746,7 @@ function ___wavgForCode(txs){
       qty -= sellQty;
       totalCost -= costRemoved;
       if (qty <= POS_EPS) { qty = 0; totalCost = 0; }
-      const tax = ___saleTax(pnl, tx.taxRate);
+      const tax = tx.tax ?? ___saleTax(pnl, tx.taxRate);
       sales.push({txId: tx.id, date: tx.date, code: tx.code, name: tx.name, qty: tx.qty, price: tx.price, proceeds, pnl, taxRate: tx.taxRate ?? 0, tax, net: proceeds - tax});
     }
   }
@@ -790,12 +792,6 @@ function recomputeFromTransactions(){
   const oldByKey = new Map(HOLDINGS.map(h => [`${h.type}-${h.code}-${h.region || ""}`, h.price]));
   HOLDINGS = result.positions.map(p => ({ ...p, price: oldByKey.get(p.id) ?? null }));
   SALES = result.sales;
-  // tx.tax is derived from tx.taxRate and the realized gain, so the cash ledger can read it per trade.
-  const taxByTx = new Map(SALES.map(s => [s.txId, s.tax]));
-  for (const tx of TRANSACTIONS){
-    const tax = taxByTx.get(tx.id);
-    if (tax > 0) tx.tax = tax; else delete tx.tax;
-  }
   syncContribFromTransactions();
   ___rebuildDerived();
 }
@@ -1011,7 +1007,7 @@ function openTxDelete(tid){
   const tx = TRANSACTIONS.find(t => t.id === tid);
   if (!tx) return;
   txDeletingId = tid;
-  document.getElementById('txDeleteBox').innerHTML = `<div><b>${tx.code}</b> · ${tx.name||''}</div><div>${tx.date} · ${tx.side==='buy'?'Alış':'Satış'} · ${nf(tx.qty, tx.qty<10?4:0)} adet @ ${nf(tx.price,tx.price<100?2:0)} ₺</div><div>Toplam: <b>${moneyTRY(tx.qty*tx.price)}</b></div>${tx.fee>0?`<div>İşlem ücreti: <b>${feeMoney(tx)}</b></div>`:''}`;
+  document.getElementById('txDeleteBox').innerHTML = `<div><b>${tx.code}</b> · ${tx.name||''}</div><div>${tx.date} · ${tx.side==='buy'?'Alış':'Satış'} · ${nf(tx.qty, tx.qty<10?4:0)} adet @ ${nf(tx.price,tx.price<100?2:0)} ₺</div><div>Toplam: <b>${moneyTRY(tx.qty*tx.price)}</b></div>${tx.fee>0?`<div>İşlem ücreti: <b>${feeMoney(tx)}</b></div>`:''}${tx.side==='sell'&&tx.tax>0?`<div>Stopaj: <b>${moneyTRY(tx.tax)}</b></div>`:''}`;
   document.getElementById('txDeleteOverlay').classList.add('open');
 }
 
@@ -1107,7 +1103,7 @@ function ___closeDayPct(){
     for(const tx of TRANSACTIONS){
       if(`${tx.type}-${tx.code}-${tx.region||""}`!==h.id || tx.date<ref.date) continue;
       if(tx.side==='buy'){ startQty-=tx.qty; bought+=tx.qty*tx.price+(tx.fee||0); }
-      else { startQty+=tx.qty; sold+=tx.qty*tx.price-(tx.fee||0); }
+      else { startQty+=tx.qty; sold+=tx.qty*tx.price-(tx.fee||0)-(tx.tax||0); }
     }
     const start=Math.max(startQty,0)*ref.prev+bought;
     base+=start;
@@ -1348,6 +1344,7 @@ function fxInfo(p){
   document.getElementById(p+'_fxInfo').textContent =
     tradeIsUsd(p)&&qty>0&&usd>0&&fx>0 ? `Toplam ${usdMoney(qty*usd)} = ₺${nf(qty*usd*fx,2)}` : '';
   feeInfo(p);
+  if (p==='s') renderSellSummary();
 }
 // Fills the rate for the form's date. Resolves true if this call's rate was applied.
 async function loadFx(p){
@@ -1653,7 +1650,8 @@ document.getElementById('saveAdd').onclick = ()=>{
   if (txEditingId) {
     const tx = TRANSACTIONS.find(x => x.id === txEditingId);
     if (!tx) { txEditingId = null; closeModal('addOverlay'); return; }
-    const changes = { side: editTxSide, type: t, region, code, name, qty, ...trade, ...fee, date: buyDate };
+    const edited = { side: editTxSide, type: t, region, code, name, qty, ...trade, ...fee, date: buyDate };
+    const changes = { ...edited, ...___withholding({ ...tx, ...edited }, tx.taxRate) };
     settleFee({ ...tx, ...changes }, tx, feeNewMoney => {
       Object.assign(tx, changes, { feeNewMoney });
       // For BUY tx, ensure bmAtCost exists
@@ -1733,7 +1731,7 @@ function openSell(hid){
   document.getElementById('s_date').value=new Date().toISOString().slice(0,10);
   setFx('s','');
   fillFee('s');
-  if(usd)loadFx('s').then(renderSellSummary);
+  if(usd)loadFx('s');
   document.getElementById('s_taxField').style.display = h.type === 'fon' ? '' : 'none';
   document.getElementById('s_tax').value = h.type === 'fon' ? DEFAULT_FUND_TAX_RATE : '';
   renderSellSummary();
@@ -1743,16 +1741,23 @@ const DEFAULT_FUND_TAX_RATE = 15;
 // Withholding rate typed in the sell form; 0 outside funds, null when it is not a rate between 0 and 100.
 function readSellTaxRate(h){
   if (h.type !== 'fon') return 0;
-  const raw = document.getElementById('s_tax').value.trim();
+  const input = document.getElementById('s_tax'), raw = input.value.trim();
+  if (input.validity.badInput) return null;
   if (raw === '') return 0;
   const rate = parseFloat(raw);
   if (Number.isNaN(rate) || rate < 0 || rate > 100) return null;
   return rate;
 }
-function ___previewSale(h, draft){
-  const txs = TRANSACTIONS.filter(t => t.type === h.type && t.code === h.code && (t.region || "") === (h.region || ""));
+// The sale a sell trade produces among the other trades of its asset, under the selected cost method.
+function ___saleOf(tx){
+  const txs = TRANSACTIONS.filter(t => t.id !== tx.id && t.type === tx.type && t.code === tx.code && (t.region || "") === (tx.region || ""));
   const algo = (state.costMethod || "fifo") === "fifo" ? ___fifoForCode : ___wavgForCode;
-  return algo(txs.concat({ ...draft, id: '__draft__', side: 'sell', type: h.type, region: h.region, code: h.code })).sales.find(x => x.txId === '__draft__');
+  return algo(txs.concat(tx)).sales.find(x => x.txId === tx.id);
+}
+// taxRate and tax to save on a trade: the withholding of a fund sale, nothing on any other trade.
+function ___withholding(tx, taxRate){
+  if (tx.side !== 'sell' || tx.type !== 'fon' || !(taxRate > 0)) return { taxRate: undefined, tax: undefined };
+  return { taxRate, tax: ___saleOf({ ...tx, taxRate, tax: undefined }).tax };
 }
 function renderSellSummary(){
   const box = document.getElementById('sellSummary');
@@ -1768,13 +1773,15 @@ function renderSellSummary(){
   const price = usd ? entered * fx : entered;
   const fee = feeAmount > 0 ? (feeUsd ? feeAmount * fx : feeAmount) : 0;
   const date = gv('s_date') || new Date().toISOString().slice(0,10);
-  const sale = ___previewSale(h, { date, qty, price, fee, taxRate: rate });
+  const sale = ___saleOf({ id: '__draft__', side: 'sell', type: h.type, region: h.region, code: h.code, date, qty, price, fee, taxRate: rate });
+  const toWallet = ___cashEffect({ side: 'sell', qty, price, fee, tax: sale.tax });
   const feeRow = fee > 0 ? ` · Ücret: <b>−${moneyTRY(fee)}</b>` : '';
   const taxRow = h.type === 'fon' ? `<div>Stopaj (%${nf(rate, rate % 1 ? 2 : 0)}): <b>−${moneyTRY(sale.tax)}</b></div>` : '';
   box.style.display = '';
-  box.innerHTML = `<div>Brüt satış: <b>${moneyTRY(qty * price)}</b>${feeRow}</div><div>Kâr/zarar: <b class="${cls(sale.pnl)}">${moneyTRY(sale.pnl)}</b></div>${taxRow}<div>Kasaya geçecek: <b>${moneyTRY(sale.net)}</b></div>`;
+  box.innerHTML = `<div>Brüt satış: <b>${moneyTRY(qty * price)}</b>${feeRow}</div><div>Kâr/zarar: <b class="${cls(sale.pnl)}">${moneyTRY(sale.pnl)}</b></div>${taxRow}<div>Kasaya geçecek: <b>${moneyTRY(toWallet)}</b></div>`;
 }
-['s_qty','s_price','s_date','s_tax','s_fee','s_fx'].forEach(i => document.getElementById(i).addEventListener('input', renderSellSummary));
+// Quantity, price, rate and date changes reach the summary through fxInfo('s').
+['s_tax','s_fee'].forEach(i => document.getElementById(i).addEventListener('input', renderSellSummary));
 document.getElementById('s_feeCcy').addEventListener('change', renderSellSummary);
 document.getElementById('confirmSell').onclick=()=>{
   const h = HOLDINGS.find(x => x.id === sellingId);
@@ -1792,12 +1799,13 @@ document.getElementById('confirmSell').onclick=()=>{
   if (!fee) return;
   const taxRate = readSellTaxRate(h);
   if (taxRate === null) { toast("Stopaj oranı 0–100 arasında olmalı"); return; }
-  const sellTx = {
+  const trade = {
     id: id(), date,
     side: "sell",
     type: h.type, region: h.region, code: h.code, name: h.name,
-    qty, price, ...(usd ? { priceUSD: entered, fxRate: fx } : {}), ...fee, ...(taxRate > 0 ? { taxRate } : {})
+    qty, price, ...(usd ? { priceUSD: entered, fxRate: fx } : {}), ...fee
   };
+  const sellTx = { ...trade, ...___withholding(trade, taxRate) };
   settleFee(sellTx, null, feeNewMoney => {
     const saved = { ...sellTx, feeNewMoney };
     TRANSACTIONS.push(saved);

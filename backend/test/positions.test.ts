@@ -148,6 +148,26 @@ describe("withholding tax on a sale", () => {
     expect(sale.net).toBe(2700);
   });
 
+  it("the sale carries the id and the rate of its sell trade", () => {
+    const trade = { ...sell("2026-03-01", 100, 30), taxRate: 15 };
+    for (const algo of [fifoForCode, wavgForCode]) {
+      const [sale] = algo([...buys, trade]).sales;
+      expect(sale.txId).toBe(trade.id);
+      expect(sale.taxRate).toBe(15);
+    }
+  });
+
+  it("an amount saved on the trade is kept, whatever the cost method derives", () => {
+    const trade = { ...sell("2026-03-01", 100, 30), taxRate: 15, tax: 300 };
+    for (const algo of [fifoForCode, wavgForCode]) {
+      const [sale] = algo([...buys, trade]).sales;
+      expect(sale.tax).toBe(300);
+      expect(sale.net).toBe(2700);
+    }
+    const [zero] = wavgForCode([...buys, { ...trade, tax: 0 }]).sales;
+    expect(zero.tax).toBe(0);
+  });
+
   it("wavg: takes the rate from the gain over the average cost", () => {
     const [sale] = wavgForCode([...buys, { ...sell("2026-03-01", 100, 30), taxRate: 15 }]).sales;
     expect(sale.pnl).toBe(1500);

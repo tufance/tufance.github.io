@@ -20,6 +20,8 @@ export interface Transaction {
   feeNewMoney?: boolean;
   /** Withholding tax rate (percent) on the gain of a fund sale. */
   taxRate?: number;
+  /** Withheld amount, always TRY, fixed when the sale is saved or edited. Derived from taxRate when absent. */
+  tax?: number;
   bmAtCost?: { gold: number; usd: number; bist: number } | null;
 }
 
@@ -106,7 +108,7 @@ export function fifoForCode(txs: Transaction[]): CodeResult {
       const proceeds = consumed * tx.price - (tx.fee ?? 0);
       const pnl = proceeds - costRemoved;
       realizedPnL += pnl;
-      const tax = saleTax(pnl, tx.taxRate);
+      const tax = tx.tax ?? saleTax(pnl, tx.taxRate);
       sales.push({
         txId: tx.id, date: tx.date, code: tx.code, name: tx.name,
         qty: tx.qty, price: tx.price, proceeds, pnl,
@@ -160,7 +162,7 @@ export function wavgForCode(txs: Transaction[]): CodeResult {
         qty = 0;
         totalCost = 0;
       }
-      const tax = saleTax(pnl, tx.taxRate);
+      const tax = tx.tax ?? saleTax(pnl, tx.taxRate);
       sales.push({
         txId: tx.id, date: tx.date, code: tx.code, name: tx.name,
         qty: tx.qty, price: tx.price, proceeds, pnl,
