@@ -168,6 +168,17 @@ describe("withholding tax on a sale", () => {
     expect(zero.tax).toBe(0);
   });
 
+  it("fifo: a saved amount wins over the one derived from the rate", () => {
+    const [sale] = fifoForCode([...buys, { ...sell("2026-03-01", 100, 30), taxRate: 15, tax: 225 }]).sales;
+    expect(sale.tax).toBe(225);
+    expect(sale.net).toBe(2775);
+  });
+
+  it("fifo: a saved amount of 0 is kept", () => {
+    const [sale] = fifoForCode([...buys, { ...sell("2026-03-01", 100, 30), taxRate: 15, tax: 0 }]).sales;
+    expect(sale.tax).toBe(0);
+  });
+
   it("wavg: takes the rate from the gain over the average cost", () => {
     const [sale] = wavgForCode([...buys, { ...sell("2026-03-01", 100, 30), taxRate: 15 }]).sales;
     expect(sale.pnl).toBe(1500);
